@@ -33,9 +33,11 @@ jobs:
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -44,13 +46,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pytest
       - name: Offline analysis and finance logic tests
-        run: python -m pytest -q selftest.py
+        run: python -m pytest -q selftest.py tests_hotfix.py
       - name: Download & strictly validate daily adjusted prices
         run: python update_prices.py
       - name: Build analysis + next-session execution backtest
         run: python analysis.py
       - name: Optional Treasury yield refresh
-        run: python update_rates.py || echo 'FRED unavailable; prior yield file preserved.'
+        run: python update_rates.py || echo 'US Treasury/FRED unavailable; previous yield file preserved; not fresh.'
       - name: Weekly / manual optional SEC reported fundamentals and Yahoo indicative quote
         run: |
           # UTC Friday is Saturday in Korea; also run on manual dispatch and initial push.
@@ -59,6 +61,24 @@ jobs:
           else
             echo 'Keeping previously verified weekly financial report.'
           fi
+      - name: Summarize optional data health
+        if: always()
+        run: |
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          f=Path('data/fundamentals_latest.json')
+          if f.exists():
+              obj=json.loads(f.read_text(encoding='utf-8'))
+              stocks=obj.get('stocks',{})
+              good=sum(v.get('secStatus')=='ok' for v in stocks.values())
+              print(f'SEC official reported figures: {good}/{len(stocks)} available')
+              if good==0:print('WARNING: official SEC financial feed unavailable. Price engine may still succeed.')
+              for note in obj.get('notes',[]):print('SEC note:',note)
+          else: print('SEC financial snapshot not available')
+          r=Path('data/us_treasury_latest.csv')
+          print('Rates:', ('present, '+str(r.stat().st_size)+' bytes') if r.exists() else 'unavailable')
+          PYTHON
       - name: Commit only successful validated data
         run: |
           git config user.name 'github-actions[bot]'
@@ -69,7 +89,24 @@ jobs:
           done
           if ! git diff --cached --quiet; then
             git commit -m 'data: AI radar 3 validated daily prices and financial snapshot'
-            git push origin HEAD:main
+            # New code commits can arrive while the job is running. Never force-push;
+            # fetch/rebase and retry a bounded number of times instead.
+            ok=0
+            for attempt in 1 2 3; do
+              git fetch origin main
+              if ! git rebase origin/main; then
+                git rebase --abort || true
+                echo 'ERROR: data update conflicts with changed remote files; manual review needed.' >&2
+                exit 1
+              fi
+              if git push origin HEAD:main; then ok=1; break; fi
+              echo "Non-fast-forward push on attempt $attempt; retrying fetch/rebase" >&2
+              sleep 3
+            done
+            if [ "$ok" != 1 ]; then
+              echo 'ERROR: unable to safely persist validated data; Pages will not claim a newer update.' >&2
+              exit 1
+            fi
           else
             echo 'No changes to publish.'
           fi
