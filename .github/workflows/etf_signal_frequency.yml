@@ -1,0 +1,39 @@
+name: ETF signal frequency diagnostic (manual only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    name: Recalculate A-B-C signal frequencies without publishing
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout current repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing project requirements
+        run: |
+          python -m pip install -r requirements.txt
+      - name: Validate signal frequency script
+        run: |
+          python -m unittest discover -s tests -p 'test_signal_frequency.py' -v
+      - name: Download current historical adjusted prices using existing script
+        run: |
+          python update_prices.py
+      - name: Calculate retrospective signal frequencies (no future returns)
+        run: |
+          python signal_frequency.py --prices data/ai_prices.csv --out-dir signal_frequency_output
+      - name: Upload report only; never commit raw prices or change site
+        uses: actions/upload-artifact@v4
+        with:
+          name: etf-signal-frequency-${{ github.run_number }}
+          path: signal_frequency_output/
+          if-no-files-found: error
+          retention-days: 30
